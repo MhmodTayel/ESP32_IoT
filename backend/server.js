@@ -291,8 +291,8 @@ async function start() {
   await mongoose.connect(MONGO_URI);
   console.log("Connected to MongoDB");
 
-  server.listen(PORT, () => {
-    console.log(`HTTP + Socket.IO listening on port ${PORT}`);
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`HTTP + Socket.IO listening on 0.0.0.0:${PORT} (reachable from LAN / ESP32)`);
   });
 }
 
