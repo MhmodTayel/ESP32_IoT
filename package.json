@@ -1,0 +1,10 @@
+{
+  "name": "iot-fullstack",
+  "private": true,
+  "description": "Monorepo: ESP32 IoT backend + Vite/React dashboard",
+  "scripts": {
+    "dev": "bash scripts/dev.sh",
+    "dev:backend": "npm run dev --prefix backend",
+    "dev:frontend": "npm run dev --prefix frontend"
+  }
+}
