@@ -4,12 +4,28 @@
 #include <DHT.h>
 #include <DHT_U.h>
 
-//////////////// WIFI //////////////////
-const char* ssid = "EsraaWiFi";
-const char* password = "123456789";
+//////////////// WIFI / API //////////////////
+const char *ssid = "EsraaWiFi";
+const char *password = "123456789";
 
-const char* serverUrl = "http://192.168.1.10:3000/api/data";
-const char* deviceId = "esp32-1";
+/** Same host:port as POST /api/data (no trailing slash). */
+const char *API_BASE = "http://192.168.1.36:3000";
+const char *deviceId = "esp32-1";
+
+String urlData() { return String(API_BASE) + "/api/data"; }
+String urlControl() { return String(API_BASE) + "/api/control/" + deviceId; }
+
+//////////////// LED (GPIO23) //////////////////
+#define LED_PIN 23
+
+/** Turn grow LED on when LDR reading is below this % (0–100). */
+const int LIGHT_LED_ON_BELOW_PERCENT = 30;
+
+/** How often to GET control JSON (ms). Lower = faster dashboard override (more HTTP). */
+const unsigned long LED_POLL_MS = 150;
+
+unsigned long lastLedPoll = 0;
+bool cmdLed = false;
 
 //////////////// DHT //////////////////
 #define DHTPIN 4
@@ -21,7 +37,12 @@ unsigned long lastDHT = 0;
 unsigned long lastSend = 0;
 
 const unsigned long dhtInterval = 2000;
-const unsigned long sendInterval = 2000;
+/** How often ESP POSTs /api/data — dashboard updates roughly this often (not SENSOR_LOG_MS). */
+const unsigned long sendInterval = 1000;
+/** Serial-only snapshot interval; does not delay HTTP or the web UI. */
+const unsigned long SENSOR_LOG_MS = 5000;
+
+unsigned long lastSensorLog = 0;
 
 //////////////// SOIL //////////////////
 #define SOIL_PIN 34
@@ -43,12 +64,70 @@ int lightPercent = 0;
 #define S3 25
 #define sensorOut 27
 
+/** pulseIn max wait (µs) so color reads do not block LED updates for seconds. */
+const uint32_t COLOR_PULSE_US = 100000;
+
 int red, green, blue;
 int nutrientValue = 0;
 
 ////////////////////////////////////////////////
 
+static bool jsonBoolField(const String &json, const char *field) {
+  String key = String("\"") + field + "\":";
+  int i = json.indexOf(key);
+  if (i < 0) return false;
+  i += key.length();
+  while (i < (int)json.length() && (json.charAt(i) == ' ' || json.charAt(i) == '\t')) i++;
+  if (i < (int)json.length() && json.substring(i, i + 4) == "true") return true;
+  return false;
+}
+
+/** Fetch control JSON; `led` from server can force LED on in bright conditions (OR with LDR rule). */
+static void pollLedFromServer() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastLedPoll < LED_POLL_MS) return;
+  lastLedPoll = millis();
+
+  HTTPClient http;
+  http.setTimeout(5000);
+  http.begin(urlControl());
+  int code = http.GET();
+  if (code == 200) {
+    String body = http.getString();
+    cmdLed = jsonBoolField(body, "led");
+  }
+  http.end();
+}
+
+static void applyLedOutput() {
+  const bool darkEnoughForGrow = (lightPercent < LIGHT_LED_ON_BELOW_PERCENT);
+  const bool on = darkEnoughForGrow || cmdLed;
+  digitalWrite(LED_PIN, on ? HIGH : LOW);
+}
+
+/** Pretty-print sensors to Serial every SENSOR_LOG_MS (debug only). */
+static void logSensorsIfDue() {
+  if (millis() - lastSensorLog < SENSOR_LOG_MS) return;
+  lastSensorLog = millis();
+
+  const bool ledOn = digitalRead(LED_PIN) == HIGH;
+
+  Serial.println();
+  Serial.println("  ----------  sensors  ----------");
+  Serial.printf("  uptime        : %lu s\n", millis() / 1000UL);
+  Serial.printf("  temperature   : %.1f C\n", temperature);
+  Serial.printf("  soil          : %d %%  (ADC %d)\n", soilPercent, soilValue);
+  Serial.printf("  light         : %d %%  (ADC %d)\n", lightPercent, lightValue);
+  Serial.printf("  nutrient flag : %d\n", nutrientValue);
+  Serial.printf("  LED pin       : %s\n", ledOn ? "ON" : "OFF");
+  Serial.printf("  dashboard led : %s\n", cmdLed ? "ON" : "OFF");
+  Serial.println("  -------------------------------");
+  Serial.println();
+}
+
 void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) {
     delay(300);
@@ -59,6 +138,9 @@ void connectWiFi() {
 
 void setup() {
   Serial.begin(115200);
+
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
 
   connectWiFi();
   dht.begin();
@@ -83,8 +165,13 @@ void setup() {
 ////////////////////////////////////////////////
 
 void loop() {
+  pollLedFromServer();
+  applyLedOutput();
 
   readSensors();
+
+  pollLedFromServer();
+  applyLedOutput();
 
   readDHT();
 
@@ -92,6 +179,9 @@ void loop() {
     lastSend = millis();
     sendData();
   }
+
+  applyLedOutput();
+  logSensorsIfDue();
 }
 
 ////////////////////////////////////////////////
@@ -110,18 +200,18 @@ void readSensors() {
   lightPercent = map(lightValue, 4095, 0, 0, 100);
   lightPercent = constrain(lightPercent, 0, 100);
 
-  // 🎨 Color sensor
+  // 🎨 Color sensor (bounded pulseIn so LED polling is not starved)
   digitalWrite(S2, LOW);
   digitalWrite(S3, LOW);
-  red = pulseIn(sensorOut, LOW);
+  red = pulseIn(sensorOut, LOW, COLOR_PULSE_US);
 
   digitalWrite(S2, HIGH);
   digitalWrite(S3, HIGH);
-  green = pulseIn(sensorOut, LOW);
+  green = pulseIn(sensorOut, LOW, COLOR_PULSE_US);
 
   digitalWrite(S2, LOW);
   digitalWrite(S3, HIGH);
-  blue = pulseIn(sensorOut, LOW);
+  blue = pulseIn(sensorOut, LOW, COLOR_PULSE_US);
 
   if (red < green && green < blue) {
     nutrientValue = 1;
@@ -152,7 +242,8 @@ void sendData() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   HTTPClient http;
-  http.begin(serverUrl);
+  http.setTimeout(20000);
+  http.begin(urlData());
   http.addHeader("Content-Type", "application/json");
 
   String json = "{";
@@ -163,10 +254,7 @@ void sendData() {
   json += "\"nutrient\":" + String(nutrientValue);
   json += "}";
 
-  int code = http.POST(json);
-
-  Serial.print("HTTP: ");
-  Serial.println(code);
+  (void)http.POST(json);
 
   http.end();
 }
